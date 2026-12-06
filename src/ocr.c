@@ -670,16 +670,111 @@ static float decode(const float *p, int T, int C, Str *s)
         float best;
         int at = argmax(p, C, probabilities, &best);
         if (at && at != last) { /* 0 is the blank */
-            if (at <= G.ndict)
-                add_utf8(s, G.dict + G.dict_at[at - 1], G.dict_at[at] - G.dict_at[at - 1] - 1);
-            else
+            if (at <= G.ndict) {
+                int from = G.dict_at[at - 1], n = G.dict_at[at] - from - 1;
+                if (n > 0)
+                    add_utf8(s, G.dict + from, n);
+                else
+                    str_addn(s, L" ", 1); /* a list whose last entry is empty: it is the space */
+            } else {
                 str_addn(s, L" ", 1); /* the entry after the list is the space */
+            }
             sum += best;
             kept++;
         }
         last = at;
     }
     return kept ? sum / (float)kept : 0;
+}
+
+/* ---- the order of the characters ---------------------------------------------
+ * A recognizer trained on Arabic, and on the other scripts written right to left, is
+ * given a line as it stands on the screen, left to right, and answers in that same
+ * order: what comes back is the line reversed. It is turned back here, once, as soon
+ * as it is read: the whole line is reversed, then the runs of digits and Latin letters
+ * inside it are reversed again so they read left to right, a mark stays with the letter
+ * it belongs to, and the brackets the screen mirrors are mirrored back. */
+
+static bool rtl_letter(WCHAR c)
+{
+    return (c >= 0x0590 && c <= 0x08FF) || (c >= 0xFB1D && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF);
+}
+
+/* a mark that belongs to the letter before it (Arabic harakat and their kin) */
+static bool mark_char(WCHAR c)
+{
+    return (c >= 0x0300 && c <= 0x036F) || (c >= 0x0483 && c <= 0x0489) || (c >= 0x0591 && c <= 0x05BD) ||
+           (c >= 0x0610 && c <= 0x061A) || (c >= 0x064B && c <= 0x065F) || c == 0x0670 ||
+           (c >= 0x06D6 && c <= 0x06DC) || (c >= 0x06DF && c <= 0x06E4) || (c >= 0x06E7 && c <= 0x06E8) ||
+           (c >= 0x06EA && c <= 0x06ED) || (c >= 0x0711 && c <= 0x0711) || (c >= 0x0730 && c <= 0x074A) ||
+           (c >= 0x07A6 && c <= 0x07B0) || (c >= 0x0816 && c <= 0x082D) || (c >= 0x08D3 && c <= 0x08E1) ||
+           (c >= 0x08E3 && c <= 0x08FF);
+}
+
+/* a character that keeps its own left-to-right order inside the line */
+static bool ltr_char(WCHAR c)
+{
+    return (c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') ||
+           (c >= 0x00C0 && c <= 0x024F);
+}
+
+/* the bracket that stands for this one when the line is read the other way round */
+static WCHAR mirror(WCHAR c)
+{
+    switch (c) {
+    case L'(': return L')';
+    case L')': return L'(';
+    case L'[': return L']';
+    case L']': return L'[';
+    case L'{': return L'}';
+    case L'}': return L'{';
+    case L'<': return L'>';
+    case L'>': return L'<';
+    case 0x00AB: return 0x00BB;
+    case 0x00BB: return 0x00AB;
+    }
+    return c;
+}
+
+/* p, n: one line as the recognizer gave it. A line of a right-to-left script is put
+ * in reading order in place; any other line is left alone. */
+static void line_order(WCHAR *p, int n)
+{
+    bool rtl = false;
+    for (int i = 0; i < n && !rtl; i++)
+        rtl = rtl_letter(p[i]);
+    if (!rtl)
+        return;
+    WCHAR *t = mem_alloc((size_t)n * sizeof(WCHAR));
+    if (!t)
+        return;
+    int o = 0;
+    for (int e = n; e > 0;) {
+        int b = e - 1;
+        while (b > 0 && mark_char(p[b]))
+            b--; /* back to the letter the marks belong to */
+        for (int i = b; i < e; i++)
+            t[o++] = p[i];
+        e = b;
+    }
+    for (int i = 0; i < n;) {
+        if (!ltr_char(t[i])) {
+            i++;
+            continue;
+        }
+        int j = i;
+        while (j < n && ltr_char(t[j]))
+            j++;
+        for (int a = i, b = j - 1; a < b; a++, b--) {
+            WCHAR c = t[a];
+            t[a] = t[b];
+            t[b] = c;
+        }
+        i = j;
+    }
+    for (int i = 0; i < n; i++)
+        p[i] = mirror(t[i]);
+    mem_free(t);
 }
 
 /* The lines are read by several threads at once, each taking the next line off a
@@ -726,6 +821,8 @@ static bool read_one(Reading *j, int at, int who)
     ln->text = sc->chars.n;
     ln->score = decode(p, steps, (int)dims[2], &sc->chars);
     ln->len = sc->chars.n - ln->text;
+    if (ln->len > 0)
+        line_order(sc->chars.p + ln->text, ln->len);
     ln->row = who;
     ln->rc = (RECT){b->l, b->t, b->r, b->b};
     G.o.ReleaseValue(res);
