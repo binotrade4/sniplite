@@ -1,0 +1,85 @@
+name: build arabic
+
+# Builds sniplite on a Windows runner with the Arabic recognizer in place of the
+# PP-OCRv6 one, and publishes the portable program that carries the module inside
+# itself. The module zip is published beside it, under the tag src/ocr_get.c names,
+# so that Settings -> download the module hands out this module and not the other one.
+
+on:
+  push:
+    branches: [arabic-ocr]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: MinGW-w64 (the toolchain the project builds with)
+        shell: cmd
+        run: |
+          C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-x86_64-gcc"
+          echo C:\msys64\mingw64\bin>> %GITHUB_PATH%
+
+      - name: The module's files, with the Arabic recognizer
+        shell: cmd
+        run: |
+          mkdir build
+          curl -sSL -o build\upstream.zip https://github.com/MrTangLuyao/sniplite/releases/download/ocr-2/sniplite_ocr.zip
+          tar -xf build\upstream.zip -C build
+          if not exist build\ocr\onnxruntime.dll exit /b 1
+          del build\ocr\PP-OCRv6_rec_tiny.onnx
+          copy ocr-arabic\arabic_PP-OCRv5_rec_mobile.onnx build\ocr\arabic_PP-OCRv5_rec_mobile.onnx
+          dir build\ocr
+
+      - name: The module zip
+        shell: cmd
+        run: |
+          cd build
+          tar -a -c -f sniplite_ocr.zip ocr/PP-OCRv6_det_tiny.onnx ocr/arabic_PP-OCRv5_rec_mobile.onnx ^
+            ocr/onnxruntime.dll ocr/vcruntime140.dll ocr/vcruntime140_1.dll ocr/msvcp140_1.dll ^
+            ocr/msvcp140.dll ocr/NOTICE.txt ocr/LICENSE-onnxruntime.txt ocr/LICENSE-PaddleOCR.txt ^
+            ocr/ThirdPartyNotices-onnxruntime.txt
+          dir sniplite_ocr.zip
+
+      - name: Point the program at this module
+        shell: bash
+        run: python .github/scripts/patch_module.py
+
+      - name: Build
+        shell: cmd
+        run: build.bat
+
+      - name: The portable program that carries the module
+        shell: cmd
+        run: |
+          copy /b build\sniplite.exe + build\sniplite_ocr.zip build\sniplite_arabic_portable_with_OCR_x64.exe
+          dir build\*.exe
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ocr-arabic-1
+          name: sniplite with Arabic text recognition
+          body: |
+            sniplite built with the RapidOCR Arabic recognizer (PP-OCRv5, mobile) in place of
+            the PP-OCRv6 one, plus the two fixes for its output: the character list's last
+            entry is the space, and a line of Arabic is turned back into reading order.
+
+            sniplite_arabic_portable_with_OCR_x64.exe is the whole program: nothing to
+            install, and the text recognition module is inside it.
+          files: |
+            build/sniplite_arabic_portable_with_OCR_x64.exe
+            build/sniplite_ocr.zip
+          fail_on_unmatched_files: true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sniplite-arabic
+          path: |
+            build/sniplite_arabic_portable_with_OCR_x64.exe
+            build/sniplite_ocr.zip
