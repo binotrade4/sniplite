@@ -37,6 +37,13 @@ typedef struct {
     char *in, *out; /* names of its input and output */
 } Net;
 
+/* The characters a recognizer knows, as its model carries them: UTF-8, one per line. */
+typedef struct {
+    char *text;
+    int *at; /* where each starts; at[n] is the end */
+    int n;
+} Dict;
+
 static struct {
     HMODULE dll;
     Ort o;
@@ -44,10 +51,12 @@ static struct {
     OrtMemoryInfo *mem;
     OrtAllocator *alloc;
     Net det, rec;
-    char *dict;   /* the recognizer's characters, UTF-8, one per line */
-    int *dict_at; /* where each starts; dict_at[ndict] is the end */
-    int ndict;
-    int workers;  /* threads reading lines at once */
+    Net num;                 /* the same line read again for its digits, when that model is there */
+    volatile LONG num_state; /* 0 untried, 1 being loaded, 2 there, 3 not */
+    Dict dict;               /* the recognizer's characters */
+    Dict numdict;            /* the digits pass's */
+    WCHAR dir[MAX_PATH * 2]; /* where the module's files are */
+    int workers;             /* threads reading lines at once */
     WCHAR err[200];
 } G;
 
@@ -158,35 +167,35 @@ static bool nets_open(const WCHAR *dir, const OrtSessionOptions *det, const OrtS
     return d && r.good;
 }
 
-/* the characters the recognizer knows are stored in the model itself */
-static bool dict_read(void)
+/* the characters a recognizer knows are stored in the model itself */
+static bool dict_of(Dict *d, OrtSession *s)
 {
     OrtModelMetadata *meta = NULL;
-    if (!ok(G.o.SessionGetModelMetadata(G.rec.s, &meta)))
+    if (!ok(G.o.SessionGetModelMetadata(s, &meta)))
         return false;
-    bool got = G.dict || ok(G.o.ModelMetadataLookupCustomMetadataMap(meta, G.alloc, "character", &G.dict));
+    bool got = d->text || ok(G.o.ModelMetadataLookupCustomMetadataMap(meta, G.alloc, "character", &d->text));
     G.o.ReleaseModelMetadata(meta);
-    if (!got || !G.dict)
+    if (!got || !d->text)
         return fail(L"the recognition model carries no character list");
     int n = 1, len = 0;
-    for (; G.dict[len]; len++)
-        n += G.dict[len] == '\n';
-    G.dict_at = mem_alloc(((size_t)n + 1) * sizeof(int));
-    if (!G.dict_at)
+    for (; d->text[len]; len++)
+        n += d->text[len] == '\n';
+    d->at = mem_alloc(((size_t)n + 1) * sizeof(int));
+    if (!d->at)
         return fail(L"out of memory");
     n = 0;
-    G.dict_at[n++] = 0;
+    d->at[n++] = 0;
     for (int i = 0; i < len; i++)
-        if (G.dict[i] == '\n')
-            G.dict_at[n++] = i + 1;
-    G.dict_at[n] = len + 1;
-    G.ndict = n;
+        if (d->text[i] == '\n')
+            d->at[n++] = i + 1;
+    d->at[n] = len + 1;
+    d->n = n;
     return true;
 }
 
 bool ocr_load(const WCHAR *dir, int threads)
 {
-    if (G.rec.s && G.dict_at)
+    if (G.rec.s && G.dict.at)
         return true;
     WCHAR own[MAX_PATH * 2], path[MAX_PATH * 2];
     if (!dir) {
@@ -245,7 +254,8 @@ bool ocr_load(const WCHAR *dir, int threads)
     bool good = ok(G.o.CreateSessionOptions(&det)) && ok(G.o.CreateSessionOptions(&rec)) &&
                 ok(G.o.SetIntraOpNumThreads(det, det_threads)) && ok(G.o.SetSessionGraphOptimizationLevel(det, ORT_OPTIMIZE_ALL)) &&
                 ok(G.o.SetIntraOpNumThreads(rec, rec_threads)) && ok(G.o.SetSessionGraphOptimizationLevel(rec, ORT_OPTIMIZE_ALL)) &&
-                nets_open(dir, det, rec) && dict_read();
+                nets_open(dir, det, rec) && dict_of(&G.dict, G.rec.s);
+    lstrcpynW(G.dir, dir, COUNTOF(G.dir));
     if (det)
         G.o.ReleaseSessionOptions(det);
     if (rec)
@@ -595,7 +605,33 @@ typedef struct {
     int *map;     /* resize_map's two arrays */
     int mapcap;
     Str chars;    /* the text of the lines this thread read */
+    int *xs;      /* where each of those characters sits in its line */
+    float *conf;  /* and how sure the recognizer was of it */
+    int xcap;
+    Str nums;     /* the second recognizer's answer for the line being read */
+    int *numxs;
+    float *numconf;
+    int numcap;
 } Scratch;
+
+/* Room for the places of the characters a line may add: one per step, two units each. */
+static bool grow_marks(Scratch *sc, int steps)
+{
+    int need = sc->chars.n + 2 * (steps + 2);
+    if (need <= sc->xcap)
+        return true;
+    int *xs = raw_alloc((size_t)need * sizeof(int));
+    float *cf = raw_alloc((size_t)need * sizeof(float));
+    if (!xs || !cf) {
+        mem_free(xs);
+        mem_free(cf);
+        return fail(L"out of memory");
+    }
+    mem_free(sc->xs);
+    mem_free(sc->conf);
+    sc->xs = xs, sc->conf = cf, sc->xcap = need;
+    return true;
+}
 
 /* One line of the picture as the recognizer's input: its box scaled to REC_H high and
  * rw wide into 3 planes of row length W, the rest of each row zero (the padding the
@@ -659,7 +695,9 @@ static void add_utf8(Str *s, const char *u, int len)
 /* The recognizer's answer for one line (T steps of C probabilities) as text: the best
  * character of every step, without repeats and blanks. Returns the mean probability
  * of the characters kept, 0 when there are none. */
-static float decode(const float *p, int T, int C, Str *s)
+/* xs, cs: where each character it adds sits in the line and how sure the recognizer
+ * was of it, one entry per UTF-16 unit from s->n on (NULL when not wanted). */
+static float decode(const float *p, int T, int C, const Dict *d, Str *s, int *xs, float *cs, float xstep)
 {
     int last = 0, kept = 0;
     float sum = 0, one = 0;
@@ -670,14 +708,19 @@ static float decode(const float *p, int T, int C, Str *s)
         float best;
         int at = argmax(p, C, probabilities, &best);
         if (at && at != last) { /* 0 is the blank */
-            if (at <= G.ndict) {
-                int from = G.dict_at[at - 1], n = G.dict_at[at] - from - 1;
+            int from = s->n, x = (int)(((float)t + 0.5f) * xstep);
+            if (at <= d->n) {
+                int off = d->at[at - 1], n = d->at[at] - off - 1;
                 if (n > 0)
-                    add_utf8(s, G.dict + from, n);
+                    add_utf8(s, d->text + off, n);
                 else
                     str_addn(s, L" ", 1); /* a list whose last entry is empty: it is the space */
             } else {
                 str_addn(s, L" ", 1); /* the entry after the list is the space */
+            }
+            for (int i = from; xs && i < s->n; i++) {
+                xs[i] = x;
+                cs[i] = best;
             }
             sum += best;
             kept++;
@@ -698,6 +741,14 @@ static float decode(const float *p, int T, int C, Str *s)
 static bool rtl_letter(WCHAR c)
 {
     return (c >= 0x0590 && c <= 0x08FF) || (c >= 0xFB1D && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF);
+}
+
+static bool rtl_line(const WCHAR *p, int n)
+{
+    for (int i = 0; i < n; i++)
+        if (rtl_letter(p[i]))
+            return true;
+    return false;
 }
 
 /* a mark that belongs to the letter before it (Arabic harakat and their kin) */
@@ -740,10 +791,7 @@ static WCHAR mirror(WCHAR c)
  * in reading order in place; any other line is left alone. */
 static void line_order(WCHAR *p, int n)
 {
-    bool rtl = false;
-    for (int i = 0; i < n && !rtl; i++)
-        rtl = rtl_letter(p[i]);
-    if (!rtl)
+    if (!rtl_line(p, n))
         return;
     WCHAR *t = mem_alloc((size_t)n * sizeof(WCHAR));
     if (!t)
@@ -775,6 +823,226 @@ static void line_order(WCHAR *p, int n)
     for (int i = 0; i < n; i++)
         p[i] = mirror(t[i]);
     mem_free(t);
+}
+
+/* ---- the numbers a line lost --------------------------------------------------
+ * A recognizer trained on Arabic reads the letters and, in some lines, steps over the
+ * numbers standing among them: "سعر 300 جنيه" comes back as "سعر جنيه". The PP-OCRv6
+ * recognizer that sniplite came with reads such a line badly as a whole but its numbers
+ * are right. So the line is read a second time by that model, and only what it sees in
+ * the places the first model left empty is put back, with a space around it. */
+
+#define NUM_ANCHOR 0.3f /* closer than this to a letter of the line is no gap */
+#define NUM_RUN 1.0f    /* characters closer than this are one run */
+#define NUM_SPACE 0.5f  /* a gap wider than this gets a space */
+#define NUM_CONF 0.5f   /* a character the second reading is at least this sure of */
+#define NUM_ONE 0.85f   /* and this sure of, when it stands alone */
+
+typedef struct {
+    int x;   /* where it sits in the line, as that recognizer saw it */
+    WCHAR c;
+    float p; /* how sure it was */
+} Mark;
+
+static bool digit_ch(WCHAR c)
+{
+    return (c >= L'0' && c <= L'9') || (c >= 0x0660 && c <= 0x0669) || (c >= 0x06F0 && c <= 0x06F9);
+}
+
+static bool sep_ch(WCHAR c)
+{
+    return c == L'.' || c == L',' || c == L':' || c == L'/' || c == L'-';
+}
+
+static bool latin_ch(WCHAR c)
+{
+    return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+}
+
+/* a character of the second reading that may belong in a gap of the first */
+static bool num_cand(const Mark *b, const Mark *a, int na, float charw)
+{
+    if (!digit_ch(b->c) && !sep_ch(b->c) && !latin_ch(b->c))
+        return false;
+    if (b->p < NUM_CONF)
+        return false;
+    for (int i = 0; i < na; i++) {
+        if (a[i].c == L' ')
+            continue;
+        int d = b->x - a[i].x;
+        if (d < 0)
+            d = -d;
+        if ((float)d <= NUM_ANCHOR * charw)
+            return false;
+    }
+    return true;
+}
+
+/* a: the line as the first recognizer read it, in the order it stands on the screen;
+ * b: the same line as the second read it. out: a, with the runs of digits b saw where a
+ * had nothing, and a space where one of them meets a character of a. */
+static void num_merge(const Mark *a, int na, const Mark *b, int nb, int rw, Str *out)
+{
+    int anchor = 0, digits = 0;
+    for (int i = 0; i < na; i++) {
+        anchor += a[i].c != L' ';
+        digits += digit_ch(a[i].c);
+    }
+    if (digits || !anchor || !nb) { /* nothing to add, or nothing to add it to */
+        for (int i = 0; i < na; i++)
+            str_addn(out, &a[i].c, 1);
+        return;
+    }
+    float charw = (float)rw / (float)anchor;
+    Mark *m = mem_alloc((size_t)(na + nb) * sizeof(Mark));
+    if (!m) {
+        for (int i = 0; i < na; i++)
+            str_addn(out, &a[i].c, 1);
+        return;
+    }
+    int nm = 0;
+    for (int i = 0; i < nb;) {
+        if (!num_cand(&b[i], a, na, charw)) {
+            i++;
+            continue;
+        }
+        int j = i; /* one run of characters standing together */
+        while (j + 1 < nb && num_cand(&b[j + 1], a, na, charw) &&
+               (float)(b[j + 1].x - b[j].x) < NUM_RUN * charw)
+            j++;
+        bool has = false;
+        for (int k = i; k <= j; k++)
+            has |= digit_ch(b[k].c);
+        if (has && (j > i || b[i].p >= NUM_ONE))
+            for (int k = i; k <= j; k++)
+                m[nm++] = b[k];
+        i = j + 1;
+    }
+    if (!nm) {
+        for (int i = 0; i < na; i++)
+            str_addn(out, &a[i].c, 1);
+        mem_free(m);
+        return;
+    }
+    int i = 0, k = 0, px = -1;
+    bool from_b = false;
+    while (i < na || k < nm) {
+        bool take = i >= na || (k < nm && m[k].x < a[i].x);
+        int x = take ? m[k].x : a[i].x;
+        WCHAR c = take ? m[k].c : a[i].c;
+        if (px >= 0 && take != from_b && out->n > 0) {
+            WCHAR pc = out->p[out->n - 1];
+            if (pc != L' ' && c != L' ' && (float)(x - px) > NUM_SPACE * charw)
+                str_addn(out, L" ", 1);
+        }
+        str_addn(out, &c, 1);
+        px = x;
+        from_b = take;
+        if (take)
+            k++;
+        else
+            i++;
+    }
+    mem_free(m);
+}
+
+/* The second recognizer: opened once, on the first line that needs it, and only when
+ * the module has such a model beside the others. */
+static bool num_load(void)
+{
+    if (G.num_state == 2)
+        return true;
+    if (G.num_state == 3)
+        return false;
+    if (InterlockedCompareExchange(&G.num_state, 1, 0) != 0)
+        return G.num_state == 2; /* another thread is opening it */
+    WCHAR path[MAX_PATH * 2];
+    bool good = false;
+    if (G.dir[0] && find_file(G.dir, L"*num*.onnx", path, COUNTOF(path))) {
+        OrtSessionOptions *opts = NULL;
+        good = ok(G.o.CreateSessionOptions(&opts)) && ok(G.o.SetIntraOpNumThreads(opts, 1)) &&
+               ok(G.o.SetSessionGraphOptimizationLevel(opts, ORT_OPTIMIZE_ALL)) &&
+               ok(G.o.CreateSession(G.env, path, opts, &G.num.s)) &&
+               ok(G.o.SessionGetInputName(G.num.s, 0, G.alloc, &G.num.in)) &&
+               ok(G.o.SessionGetOutputName(G.num.s, 0, G.alloc, &G.num.out)) && dict_of(&G.numdict, G.num.s);
+        if (opts)
+            G.o.ReleaseSessionOptions(opts);
+    }
+    if (!good && G.num.s) {
+        G.o.ReleaseSession(G.num.s);
+        G.num.s = NULL;
+    }
+    G.num_state = good ? 2 : 3;
+    return good;
+}
+
+/* The line, read a second time by the digits model: the numbers the first reading lost
+ * are put back into it. ln->len follows the new text. */
+static void num_fill(Scratch *sc, OcrLine *ln, int steps, int W, int rw)
+{
+    for (int i = 0; i < ln->len; i++)
+        if (digit_ch(sc->chars.p[ln->text + i]))
+            return; /* it read the numbers itself */
+    if (!num_load())
+        return;
+    int64_t shape[4] = {1, 3, REC_H, W}, dims[3];
+    OrtValue *res = NULL;
+    float *p = NULL;
+    if (!run(&G.num, sc->t, shape, &res, &p, dims, 3))
+        return;
+    int nsteps = MINI((int)dims[1], steps);
+    if (nsteps < 1) {
+        G.o.ReleaseValue(res);
+        return;
+    }
+    int need = 2 * (nsteps + 2);
+    if (need > sc->numcap) {
+        int *xs = raw_alloc((size_t)need * sizeof(int));
+        float *cf = raw_alloc((size_t)need * sizeof(float));
+        if (!xs || !cf) {
+            mem_free(xs);
+            mem_free(cf);
+            G.o.ReleaseValue(res);
+            return;
+        }
+        mem_free(sc->numxs);
+        mem_free(sc->numconf);
+        sc->numxs = xs, sc->numconf = cf, sc->numcap = need;
+    }
+    sc->nums.n = 0;
+    decode(p, nsteps, (int)dims[2], &G.numdict, &sc->nums, sc->numxs, sc->numconf, (float)rw / (float)nsteps);
+    G.o.ReleaseValue(res);
+    if (sc->nums.n <= 0)
+        return;
+    int n = sc->nums.n;
+    Mark *a = mem_alloc((size_t)(ln->len + n) * sizeof(Mark));
+    Mark *b = mem_alloc((size_t)n * sizeof(Mark));
+    Str out = {0};
+    if (!a || !b) {
+        mem_free(a);
+        mem_free(b);
+        return;
+    }
+    for (int i = 0; i < ln->len; i++) {
+        a[i].c = sc->chars.p[ln->text + i];
+        a[i].x = sc->xs[ln->text + i];
+        a[i].p = sc->conf[ln->text + i];
+    }
+    for (int i = 0; i < n; i++) {
+        b[i].c = sc->nums.p[i];
+        b[i].x = sc->numxs[i];
+        b[i].p = sc->numconf[i];
+    }
+    num_merge(a, ln->len, b, n, rw, &out);
+    mem_free(a);
+    mem_free(b);
+    bool same = out.n == ln->len && memcmp(out.p, sc->chars.p + ln->text, (size_t)out.n * sizeof(WCHAR)) == 0;
+    if (out.n > 0 && !same) {
+        sc->chars.n = ln->text;
+        str_addn(&sc->chars, out.p, out.n);
+        ln->len = out.n;
+    }
+    str_free(&out);
 }
 
 /* The lines are read by several threads at once, each taking the next line off a
@@ -818,11 +1086,17 @@ static bool read_one(Reading *j, int at, int who)
         return false;
     OcrLine *ln = &j->slot[at];
     int steps = MINI((int)dims[1], (int)((int64_t)rw * dims[1] / W) + 2); /* the rest is padding */
+    if (!grow_marks(sc, steps))
+        return false;
     ln->text = sc->chars.n;
-    ln->score = decode(p, steps, (int)dims[2], &sc->chars);
+    ln->score = decode(p, steps, (int)dims[2], &G.dict, &sc->chars, sc->xs + ln->text, sc->conf + ln->text,
+                       (float)rw / (float)MAXI(steps, 1));
     ln->len = sc->chars.n - ln->text;
-    if (ln->len > 0)
+    if (ln->len > 0) {
+        if (rtl_line(sc->chars.p + ln->text, ln->len))
+            num_fill(sc, ln, steps, W, rw); /* the numbers this recognizer left out */
         line_order(sc->chars.p + ln->text, ln->len);
+    }
     ln->row = who;
     ln->rc = (RECT){b->l, b->t, b->r, b->b};
     G.o.ReleaseValue(res);

@@ -3,7 +3,8 @@
 The program takes a module zip apart file by file and checks each one against the
 name, size and SHA-256 written in kParts; the portable program that carries the
 module inside itself goes through the same check. The Arabic build replaces the
-recognizer, so those seven entries have to name the files that are really there,
+recognizer and adds a second one that reads the numbers it steps over, so those eight
+entries have to name the files that are really there,
 and MODULE_BYTES has to be the size of the zip published beside the program.
 """
 import hashlib
@@ -15,12 +16,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 OCR = os.path.join(ROOT, "build", "ocr")
 ZIP = os.path.join(ROOT, "build", "sniplite_ocr.zip")
 REPO = os.environ.get("FORK_REPO", "binotrade4/sniplite")
-TAG = os.environ.get("MODULE_TAG", "ocr-arabic-1")
+TAG = os.environ.get("MODULE_TAG", "ocr-arabic-2")
 
 # in the order the zip holds them: msvcp140.dll is last of the runtime files on purpose
 PARTS = [
     "PP-OCRv6_det_tiny.onnx",
     "arabic_PP-OCRv5_rec_mobile.onnx",
+    "PP-OCRv6_rec_num.onnx",
     "onnxruntime.dll",
     "vcruntime140.dll",
     "vcruntime140_1.dll",
