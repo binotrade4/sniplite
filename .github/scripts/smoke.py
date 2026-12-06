@@ -11,6 +11,8 @@ import os
 import subprocess
 import sys
 
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # the console here is not UTF-8
+
 EXE = os.path.join("build", "sniplite_arabic_portable_with_OCR_x64.exe")
 PICTURES = sorted(glob.glob(os.path.join("ocr-arabic", "test-*.png")))
 
