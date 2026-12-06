@@ -1,9 +1,10 @@
 name: build arabic
 
 # Builds sniplite on a Windows runner with the Arabic recognizer in place of the
-# PP-OCRv6 one, and publishes the portable program that carries the module inside
-# itself. The module zip is published beside it, under the tag src/ocr_get.c names,
-# so that Settings -> download the module hands out this module and not the other one.
+# PP-OCRv6 one, reads the test pictures with the built program, and publishes the
+# portable program that carries the module inside itself. The module zip is published
+# beside it, under the tag src/ocr_get.c names, so that Settings -> download the module
+# hands out this module and not the other one.
 
 on:
   push:
@@ -59,6 +60,10 @@ jobs:
         run: |
           copy /b build\sniplite.exe + build\sniplite_ocr.zip build\sniplite_arabic_portable_with_OCR_x64.exe
           dir build\*.exe
+
+      - name: Read the Arabic pictures with the built program
+        shell: bash
+        run: python .github/scripts/smoke.py
 
       - name: Publish
         uses: softprops/action-gh-release@v2
